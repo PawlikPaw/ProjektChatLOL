@@ -1,276 +1,270 @@
-```cpp
 /**
  * @file main.cpp
- * @brief Obliczanie przybliżonej wartości liczby PI metodą całkowania numerycznego.
+ * @brief Wielowątkowe obliczanie przybliżonej wartości liczby PI metodą całkowania numerycznego.
  *
- * Program wykorzystuje metodę prostokątów (środków przedziałów) do
- * przybliżenia całki:
+ * Program oblicza całkę oznaczoną metodą prostokątów (reguła punktu środkowego):
+ * \f[
+ *   \pi = \int_{0}^{1} \frac{4}{1 + x^2}\,dx
+ * \f]
  *
- *     PI = integral_0^1 4 / (1 + x^2) dx
+ * Obsługuje uruchamianie z argumentami wiersza poleceń oraz tryb interaktywny.
+ * Zrównoleglenie realizowane jest za pomocą biblioteki standardowej `<thread>`
+ * (POSIX threads na systemach zgodnych z POSIX) oraz wyrażeń lambda.
  *
- * Obliczenia są równoleglone za pomocą std::thread.
- *
- * Program obsługuje dwa sposoby podania parametrów:
- *  1. argumenty wiersza poleceń:
- *       ./pi 100000000 8
- *  2. tryb interaktywny:
- *       ./pi
- *
- * @author
- * @date 2026
+ * @date 2026-12-21
  */
 
-#include <iostream>
-#include <vector>
-#include <thread>
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <iomanip>
+#include <iostream>
+#include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
-#include <cmath>
+#include <thread>
+#include <vector>
 
 /**
- * @brief Oblicza przybliżoną wartość liczby PI.
+ * @brief Prosta osłona RAII zapewniająca poprawne zakończenie (join) wszystkich wątków.
  *
- * Całka jest obliczana metodą prostokątów, wykorzystując punkty
- * znajdujące się w środkach kolejnych podprzedziałów.
- *
- * Praca jest dzielona pomiędzy określoną liczbę wątków. Każdy wątek
- * posiada własną zmienną lokalną `local_sum`, dzięki czemu nie ma
- * konieczności synchronizowania dostępu do wspólnej sumy w trakcie
- * wykonywania głównej pętli.
- *
- * @param num_intervals Liczba podziałów przedziału [0, 1].
- * @param num_threads Liczba wątków.
- * @return Przybliżona wartość liczby PI.
- *
- * @throws std::invalid_argument gdy liczba podziałów lub wątków
- *         jest mniejsza od 1.
+ * W przypadku wystąpienia wyjątku podczas tworzenia kolejnych wątków destruktor
+ * dołącza wszystkie już uruchomione wątki, zapobiegając wywołaniu std::terminate().
  */
-double calculate_pi(std::uint64_t num_intervals,
-                    unsigned int num_threads)
-{
-    if (num_intervals == 0) {
-        throw std::invalid_argument(
-            "Liczba podzialow musi byc wieksza od zera.");
+class ThreadGuard {
+public:
+    /**
+     * @brief Tworzy strażnika dla przekazanego wektora wątków.
+     * @param threads Referencja do wektora zarządzanych wątków.
+     */
+    explicit ThreadGuard(std::vector<std::thread>& threads) noexcept
+        : threads_(threads) {}
+
+    ThreadGuard(const ThreadGuard&) = delete;
+    ThreadGuard& operator=(const ThreadGuard&) = delete;
+
+    /**
+     * @brief Dołącza wszystkie wątki pozostające w stanie joinable.
+     */
+    ~ThreadGuard() {
+        for (auto& th : threads_) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
     }
 
-    if (num_threads == 0) {
-        throw std::invalid_argument(
-            "Liczba watkow musi byc wieksza od zera.");
+private:
+    std::vector<std::thread>& threads_; ///< Referencja do wektora wątków.
+};
+
+/**
+ * @brief Funkcja podcałkowa f(x) = 4 / (1 + x^2).
+ *
+ * Jej całka oznaczona na przedziale [0, 1] jest równa liczbie PI.
+ *
+ * @param x Argument funkcji z przedziału [0, 1].
+ * @return Wartość funkcji w punkcie x.
+ */
+inline double f(double x) noexcept {
+    return 4.0 / (1.0 + x * x);
+}
+
+/**
+ * @brief Parsuje napis na dodatnią liczbę całkowitą typu std::uint64_t.
+ *
+ * Odrzuca wartości ujemne, puste, nienumeryczne (np. "12abc") oraz zero.
+ *
+ * @param text Tekst do sparsowania.
+ * @param param_name Nazwa parametru używana w komunikacie błędu.
+ * @return Dodatnia liczba całkowita.
+ * @throws std::invalid_argument Gdy tekst nie zawiera poprawnej dodatniej liczby całkowitej.
+ * @throws std::out_of_range Gdy wartość przekracza zakres std::uint64_t.
+ */
+std::uint64_t parse_positive_uint64(const std::string& text,
+                                    const std::string& param_name) {
+    if (text.empty()) {
+        throw std::invalid_argument("Parametr \"" + param_name + "\" nie moze byc pusty.");
     }
 
-    // Nie ma sensu tworzyć większej liczby wątków niż podprzedziałów.
-    const unsigned int actual_threads =
-        static_cast<unsigned int>(
-            std::min<std::uint64_t>(num_threads, num_intervals));
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') {
+            throw std::invalid_argument(
+                "Parametr \"" + param_name + "\" musi skladac sie wylacznie z cyfr.");
+        }
+    }
 
-    // Suma częściowa obliczana niezależnie przez każdy wątek.
+    std::size_t processed = 0;
+    const std::uint64_t value = std::stoull(text, &processed);
+
+    if (processed != text.size() || value == 0) {
+        throw std::invalid_argument(
+            "Parametr \"" + param_name + "\" musi byc liczba calkowita wieksza od 0.");
+    }
+
+    return value;
+}
+
+/**
+ * @brief Parsuje napis na dodatnią liczbę całkowitą typu unsigned int.
+ *
+ * @param text Tekst do sparsowania.
+ * @param param_name Nazwa parametru używana w komunikacie błędu.
+ * @return Dodatnia liczba typu unsigned int.
+ * @throws std::invalid_argument Gdy tekst nie jest poprawną dodatnią liczbą całkowitą.
+ * @throws std::out_of_range Gdy wartość przekracza zakres unsigned int.
+ */
+unsigned int parse_positive_uint(const std::string& text,
+                                 const std::string& param_name) {
+    const std::uint64_t value = parse_positive_uint64(text, param_name);
+    if (value > std::numeric_limits<unsigned int>::max()) {
+        throw std::out_of_range(
+            "Parametr \"" + param_name + "\" przekracza zakres unsigned int.");
+    }
+    return static_cast<unsigned int>(value);
+}
+
+/**
+ * @brief Pobiera parametry obliczeń interaktywnie ze standardowego wejścia.
+ *
+ * @param num_intervals Zmienna docelowa dla liczby podziałów przedziału.
+ * @param num_threads Zmienna docelowa dla liczby wątków.
+ * @throws std::invalid_argument Gdy odczyt lub walidacja danych nie powiedzie się.
+ * @throws std::out_of_range Gdy podana wartość wykracza poza zakres typu docelowego.
+ */
+void read_interactively(std::uint64_t& num_intervals,
+                        unsigned int& num_threads) {
+    std::string intervals_input;
+    std::string threads_input;
+
+    std::cout << "Podaj liczbe podzialow przedzialu [0, 1] (np. 100000000): ";
+    if (!(std::cin >> intervals_input)) {
+        throw std::invalid_argument("Nie udalo sie odczytac liczby podzialow.");
+    }
+
+    std::cout << "Podaj liczbe watkow (np. 1-50): ";
+    if (!(std::cin >> threads_input)) {
+        throw std::invalid_argument("Nie udalo sie odczytac liczby watkow.");
+    }
+
+    num_intervals = parse_positive_uint64(intervals_input, "liczba podzialow");
+    num_threads = parse_positive_uint(threads_input, "liczba watkow");
+}
+
+/**
+ * @brief Oblicza przybliżenie liczby PI wielowątkową metodą prostokątów.
+ *
+ * Każdy wątek otrzymuje rozłączny zakres indeksów [start, end) i gromadzi
+ * sumę wartości funkcji w zmiennej lokalnej `local_sum`. Brak współdzielonego
+ * akumulatora eliminuje wyścigi danych i narzut synchronizacji w pętli.
+ * Zapis do wektora `partial_sums` następuje wyłącznie raz po zakończeniu pętli.
+ *
+ * @param num_intervals Liczba podziałów przedziału [0, 1] (musi być > 0).
+ * @param num_threads Żądana liczba wątków (musi być > 0).
+ * @return Przybliżona wartość liczby PI.
+ * @throws std::invalid_argument Gdy liczba podziałów lub wątków wynosi 0.
+ * @throws std::system_error Gdy system operacyjny odmówi utworzenia kolejnego wątku.
+ */
+double calculate_pi(std::uint64_t num_intervals, unsigned int num_threads) {
+    if (num_intervals == 0 || num_threads == 0) {
+        throw std::invalid_argument(
+            "Liczba podzialow i liczba watkow musza byc wieksze od 0.");
+    }
+
+    const unsigned int actual_threads = static_cast<unsigned int>(
+        std::min<std::uint64_t>(num_threads, num_intervals));
+
+    const double step = 1.0 / static_cast<double>(num_intervals);
+    const std::uint64_t chunk_size = num_intervals / actual_threads;
+    const std::uint64_t remainder = num_intervals % actual_threads;
+
     std::vector<double> partial_sums(actual_threads, 0.0);
-
-    const double interval_width =
-        1.0 / static_cast<double>(num_intervals);
-
     std::vector<std::thread> threads;
     threads.reserve(actual_threads);
 
-    for (unsigned int thread_id = 0;
-         thread_id < actual_threads;
-         ++thread_id)
     {
-        /*
-         * Podział pracy:
-         *
-         * [start, end)
-         *
-         * Dzięki temu każdy podprzedział jest obsługiwany dokładnie
-         * przez jeden wątek.
-         */
-        const std::uint64_t start =
-            (num_intervals * thread_id) / actual_threads;
+        // Strażnik gwarantuje wykonanie join() dla wszystkich wątków przy wyjściu z bloku.
+        ThreadGuard guard(threads);
 
-        const std::uint64_t end =
-            (num_intervals * (thread_id + 1)) / actual_threads;
+        std::uint64_t current_start = 0;
 
-        /*
-         * Lambda jest wykonywana przez konkretny wątek.
-         *
-         * thread_id oraz granice start/end są przechwytywane przez
-         * wartość. partial_sums jest przechwytywane przez referencję,
-         * ale każdy wątek zapisuje wyłącznie do własnego elementu
-         * tablicy partial_sums.
-         */
-        threads.emplace_back(
-            [&, thread_id, start, end]()
-            {
-                double local_sum = 0.0;
+        for (unsigned int t = 0; t < actual_threads; ++t) {
+            const std::uint64_t extra =
+                (static_cast<std::uint64_t>(t) < remainder) ? 1ULL : 0ULL;
+            const std::uint64_t current_end = current_start + chunk_size + extra;
 
-                for (std::uint64_t i = start; i < end; ++i)
-                {
-                    // Środek i-tego podprzedziału.
-                    const double x =
-                        (static_cast<double>(i) + 0.5)
-                        * interval_width;
+            threads.emplace_back(
+                [&partial_sums, t, current_start, current_end, step]() {
+                    double local_sum = 0.0;
 
-                    // f(x) = 4 / (1 + x^2)
-                    local_sum +=
-                        4.0 / (1.0 + x * x);
-                }
+                    for (std::uint64_t i = current_start; i < current_end; ++i) {
+                        const double x = (static_cast<double>(i) + 0.5) * step;
+                        local_sum += f(x);
+                    }
 
-                /*
-                 * Każdy wątek zapisuje do innego elementu wektora,
-                 * więc nie występuje tutaj data race.
-                 */
-                partial_sums[thread_id] = local_sum;
-            });
+                    partial_sums[t] = local_sum;
+                });
+
+            current_start = current_end;
+        }
     }
 
-    // Oczekiwanie na zakończenie wszystkich wątków.
-    for (auto& thread : threads) {
-        thread.join();
-    }
+    const double total_sum =
+        std::accumulate(partial_sums.begin(), partial_sums.end(), 0.0);
 
-    // Sumowanie wyników częściowych już po zakończeniu wątków.
-    double total_sum = 0.0;
-
-    for (const double partial_sum : partial_sums) {
-        total_sum += partial_sum;
-    }
-
-    // Pomnożenie sumy wartości funkcji przez szerokość podprzedziału.
-    return total_sum * interval_width;
+    return total_sum * step;
 }
 
 /**
- * @brief Pobiera parametry programu w trybie interaktywnym.
+ * @brief Punkt wejścia programu.
  *
- * @param num_intervals Referencja, do której zostanie zapisana
- *        liczba podziałów.
- * @param num_threads Referencja, do której zostanie zapisana
- *        liczba wątków.
- */
-void read_interactively(std::uint64_t& num_intervals,
-                        unsigned int& num_threads)
-{
-    std::cout << "Podaj liczbe podzialow przedzialu [0, 1]: ";
-    std::cin >> num_intervals;
-
-    std::cout << "Podaj liczbe watkow: ";
-    std::cin >> num_threads;
-
-    if (!std::cin || num_intervals == 0 || num_threads == 0) {
-        throw std::invalid_argument(
-            "Nieprawidlowe parametry.");
-    }
-}
-
-/**
- * @brief Pobiera parametry programu z argumentów wiersza poleceń.
+ * Obsługiwane tryby wywołania:
+ * - Interaktywny: `./pi_calc`
+ * - Argumenty CLI: `./pi_calc <liczba_podzialow> <liczba_watkow>`
  *
- * @param argc Liczba argumentów.
- * @param argv Tablica argumentów.
- * @param num_intervals Referencja na liczbę podziałów.
- * @param num_threads Referencja na liczbę wątków.
- * @return true, jeżeli argumenty zostały poprawnie odczytane.
- * @return false, jeżeli należy przejść do trybu interaktywnego.
+ * @param argc Liczba argumentów linii poleceń.
+ * @param argv Tablica argumentów linii poleceń.
+ * @return 0 w przypadku sukcesu, 1 w przypadku błędu.
  */
-bool read_arguments(int argc,
-                    char* argv[],
-                    std::uint64_t& num_intervals,
-                    unsigned int& num_threads)
-{
-    if (argc == 1) {
-        return false;
-    }
-
-    if (argc != 3) {
-        throw std::invalid_argument(
-            "Uzycie: ./pi <liczba_podzialow> <liczba_watkow>");
-    }
-
-    try {
-        num_intervals = std::stoull(argv[1]);
-        num_threads = static_cast<unsigned int>(
-            std::stoul(argv[2]));
-    }
-    catch (const std::exception&) {
-        throw std::invalid_argument(
-            "Argumenty musza byc poprawnymi liczbami calkowitymi.");
-    }
-
-    if (num_intervals == 0 || num_threads == 0) {
-        throw std::invalid_argument(
-            "Liczba podzialow i watkow musi byc wieksza od zera.");
-    }
-
-    return true;
-}
-
-/**
- * @brief Funkcja główna programu.
- *
- * @param argc Liczba argumentów wiersza poleceń.
- * @param argv Tablica argumentów wiersza poleceń.
- * @return Kod zakończenia programu.
- */
-int main(int argc, char* argv[])
-{
+int main(int argc, char* argv[]) {
     try {
         std::uint64_t num_intervals = 0;
         unsigned int num_threads = 0;
 
-        if (!read_arguments(
-                argc,
-                argv,
-                num_intervals,
-                num_threads))
-        {
-            read_interactively(
-                num_intervals,
-                num_threads);
+        if (argc == 1) {
+            read_interactively(num_intervals, num_threads);
+        } else if (argc == 3) {
+            num_intervals = parse_positive_uint64(argv[1], "liczba podzialow");
+            num_threads = parse_positive_uint(argv[2], "liczba watkow");
+        } else {
+            throw std::invalid_argument(
+                "Uzycie: ./pi_calc <liczba_podzialow> <liczba_watkow>");
         }
+
+        const unsigned int used_threads = static_cast<unsigned int>(
+            std::min<std::uint64_t>(num_threads, num_intervals));
+
+        const auto start_time = std::chrono::steady_clock::now();
+        const double pi = calculate_pi(num_intervals, num_threads);
+        const auto end_time = std::chrono::steady_clock::now();
+
+        const std::chrono::duration<double> elapsed = end_time - start_time;
 
         std::cout << "\nParametry obliczen:\n";
         std::cout << "  Liczba podzialow: " << num_intervals << '\n';
-        std::cout << "  Liczba watkow:    " << num_threads << '\n';
-
-        /*
-         * Pomiar obejmuje właściwe obliczenia równoległe.
-         *
-         * Pomiar rozpoczyna się bezpośrednio przed wywołaniem
-         * calculate_pi(), a kończy po jego zakończeniu.
-         */
-        const auto start_time =
-            std::chrono::high_resolution_clock::now();
-
-        const double pi = calculate_pi(
-            num_intervals,
-            num_threads);
-
-        const auto end_time =
-            std::chrono::high_resolution_clock::now();
-
-        const std::chrono::duration<double> elapsed =
-            end_time - start_time;
+        std::cout << "  Liczba watkow:    " << used_threads << '\n';
 
         std::cout << std::fixed << std::setprecision(15);
-
         std::cout << "\nWynik:\n";
         std::cout << "  PI = " << pi << '\n';
 
         std::cout << std::setprecision(6);
-        std::cout << "  Czas obliczen: "
-                  << elapsed.count()
-                  << " s\n";
+        std::cout << "  Czas obliczen: " << elapsed.count() << " s\n";
 
         return 0;
-    }
-    catch (const std::exception& exception) {
-        std::cerr << "Blad: "
-                  << exception.what()
-                  << '\n';
-
+    } catch (const std::exception& e) {
+        std::cerr << "Blad: " << e.what() << '\n';
         return 1;
     }
 }
-```
